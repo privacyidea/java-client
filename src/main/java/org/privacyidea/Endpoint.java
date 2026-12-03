@@ -178,6 +178,14 @@ public class Endpoint
         {
             requestBuilder.addHeader(HEADER_USER_AGENT, piConfig.userAgent);
         }
+        // The configured API key identifies this client on every request. As with the User-Agent, an X-API-Key in
+        // the per-request headers is sent instead, so the header is never sent twice.
+        boolean callerProvidedApiKey = headers != null &&
+                                       headers.keySet().stream().anyMatch(h -> h.equalsIgnoreCase(HEADER_X_API_KEY));
+        if (!callerProvidedApiKey && piConfig.apiKey != null && !piConfig.apiKey.isEmpty())
+        {
+            requestBuilder.addHeader(HEADER_X_API_KEY, piConfig.apiKey);
+        }
         if (headers != null && !headers.isEmpty())
         {
             headers.forEach((k, v) ->

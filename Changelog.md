@@ -1,5 +1,10 @@
 # Changelog
 
+### Unreleased
+* New builder option `apiKey(String)`: the key is sent in the `X-API-Key` header with every request, also
+  with the service account login, `/validate/initialize` and `/validate/polltransaction`. An `X-API-Key` header that
+  the caller passes for a single request is sent instead. The key is never logged.
+
 ### 1.6.0 - 1 October 2026
 * Updated the bundled OkHttp to 5.4.0, kotlin-stdlib to 2.4.0 and okio to 3.18.2. OkHttp and okio are now
   referenced by their `-jvm` artifacts: OkHttp 5 is a Kotlin Multiplatform release whose plain `okhttp` artifact

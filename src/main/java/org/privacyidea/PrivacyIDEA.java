@@ -881,6 +881,7 @@ public class PrivacyIDEA implements Closeable
         private String serviceAccountName = "";
         private String serviceAccountPass = "";
         private String serviceAccountRealm = "";
+        private String apiKey = "";
         private IPILogger logger = null;
         private boolean disableLog = false;
         private IPISimpleLogger simpleLogBridge = null;
@@ -976,6 +977,20 @@ public class PrivacyIDEA implements Closeable
         }
 
         /**
+         * Set the API key of the API client that was created for this integration in privacyIDEA. The key is sent in the
+         * X-API-Key header with every request, including the service account login. If a single request already has an
+         * X-API-Key header, that header is sent instead. Leading and trailing whitespace is removed.
+         *
+         * @param apiKey API key, for example pi_&lt;key_id&gt;_&lt;secret&gt;. Null or blank sends no key.
+         * @return Builder
+         */
+        public Builder apiKey(String apiKey)
+        {
+            this.apiKey = apiKey == null ? "" : apiKey.trim();
+            return this;
+        }
+
+        /**
          * Disable logging completely regardless of any set loggers.
          *
          * @return Builder
@@ -1030,12 +1045,18 @@ public class PrivacyIDEA implements Closeable
             {
                 throw new IllegalArgumentException("userAgent must not be null or empty");
             }
+            // OkHttp refuses such a header value on every request. The message does not contain the key.
+            if (!apiKey.chars().allMatch(c -> c > 0x20 && c < 0x7f))
+            {
+                throw new IllegalArgumentException("apiKey must contain only visible ASCII characters");
+            }
             PIConfig configuration = new PIConfig(serverURL, userAgent);
             configuration.realm = realm;
             configuration.verifySSL = verifySSL;
             configuration.serviceAccountName = serviceAccountName;
             configuration.serviceAccountPass = serviceAccountPass;
             configuration.serviceAccountRealm = serviceAccountRealm;
+            configuration.apiKey = apiKey;
             configuration.disableLog = disableLog;
             configuration.httpTimeoutMs = httpTimeoutMs;
             configuration.setProxy(proxyHost, proxyPort);
