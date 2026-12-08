@@ -89,6 +89,9 @@ public class JSONParser
 {
     // The error of privacyIDEA for a request without a valid API key (AUTHENTICATE_AUTH_HEADER)
     private static final int ERROR_CODE_NO_API_CLIENT = 4033;
+    // The codes of the AuthError of privacyIDEA: AUTHENTICATE, AUTHENTICATE_WRONG_CREDENTIALS, ..._MISSING_USERNAME,
+    // ..._AUTH_HEADER, ..._DECODING_ERROR, ..._TOKEN_EXPIRED, ..._MISSING_RIGHT and ..._ILLEGAL_METHOD
+    private static final Set<Integer> LOGIN_REFUSED_CODES = Set.of(403, 4031, 4032, 4033, 4304, 4305, 4306, 4307);
     private final PrivacyIDEA privacyIDEA;
 
     public JSONParser(PrivacyIDEA privacyIDEA)
@@ -772,7 +775,7 @@ public class JSONParser
     /**
      * privacyIDEA refuses a login with an AuthError: the code 403, 4031 to 4033, or 4304 to 4307. For example, a wrong
      * password of the service account gives 4031. Another error, for example a database error during a restart, is no
-     * refusal.
+     * refusal. An unknown code is no refusal either, so that it never makes the wait for the next login longer.
      *
      * @param serverResponse body of an /auth answer
      * @return true if the body is an error answer of privacyIDEA that refuses the login
@@ -790,8 +793,7 @@ public class JSONParser
         {
             return false;
         }
-        int code = getInt(errElem.getAsJsonObject(), CODE);
-        return code == 403 || code / 10 == 403 || code / 100 == 43;
+        return LOGIN_REFUSED_CODES.contains(getInt(errElem.getAsJsonObject(), CODE));
     }
 
     /**

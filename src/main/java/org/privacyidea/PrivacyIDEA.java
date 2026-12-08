@@ -709,7 +709,7 @@ public class PrivacyIDEA implements Closeable
                 // whole seconds. So it is never later than the real one.
                 long validity = Long.parseLong(jwtMap.get(JWT_VALIDITY));
                 this.jwtState = new JwtState(jwtMap.get(JWT), requestStart + TimeUnit.SECONDS.toNanos(validity - 1));
-                nextDelaySeconds = refreshDelaySeconds(validity);
+                nextDelaySeconds = nextRefreshSeconds(validity, System.nanoTime() - requestStart);
                 jwtRetrySeconds = JWT_RETRY_MIN_SECONDS;
             }
             else
@@ -780,6 +780,22 @@ public class PrivacyIDEA implements Closeable
     static long refreshDelaySeconds(long validity)
     {
         return Math.max(1, validity - Math.min(60, validity / 5));
+    }
+
+    /**
+     * The wait from the end of the /auth request to the next refresh. The local expiry counts from the start of the
+     * request, so the time of the request is subtracted from the refresh delay. Else a slow answer moves the refresh
+     * after the expiry.
+     *
+     * @param validity     seconds from the server answer to the expiry of the JWT
+     * @param elapsedNanos the time of the /auth request
+     * @return seconds until the next refresh, at least 1
+     */
+    static long nextRefreshSeconds(long validity, long elapsedNanos)
+    {
+        // Rounded up, so that the refresh never comes later than the refresh delay after the start of the request
+        long elapsedSeconds = (Math.max(0, elapsedNanos) + TimeUnit.SECONDS.toNanos(1) - 1) / TimeUnit.SECONDS.toNanos(1);
+        return Math.max(1, refreshDelaySeconds(validity) - elapsedSeconds);
     }
 
     /**

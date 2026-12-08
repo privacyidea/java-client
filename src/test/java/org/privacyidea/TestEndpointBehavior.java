@@ -252,24 +252,28 @@ public class TestEndpointBehavior
                                              .build())
         {
             Object[][] table = {
-                    // caller value, expected X-API-Key and User-Agent
-                    {null, "configured-key", "configured-agent"},
-                    {"k\u00e9y", "configured-key", "configured-agent"},
-                    {"key\r\nX-Injected: 1", "configured-key", "configured-agent"},
-                    {"caller-value", "caller-value", "caller-value"},
+                    // caller names, caller value, expected X-API-Key and User-Agent
+                    {"x-api-key", "user-agent", null, "configured-key", "configured-agent"},
+                    {"x-api-key", "user-agent", "k\u00e9y", "configured-key", "configured-agent"},
+                    {"x-api-key", "user-agent", "key\r\nX-Injected: 1", "configured-key", "configured-agent"},
+                    {"x-api-key", "user-agent", "caller-value", "caller-value", "caller-value"},
+                    // equalsIgnoreCase matches the Kelvin sign to "K", but HTTP does not allow it in a name
+                    {"X-API-\u212Aey", "User-Agent", "caller-value", "configured-key", "caller-value"},
+                    {"X-API-Key", "User-Agent", "caller-value", "caller-value", "caller-value"},
                     };
             for (Object[] row : table)
             {
                 mockServer.clear(HttpRequest.request().withPath("/validate/check"), org.mockserver.model.ClearType.LOG);
                 Map<String, String> headers = new HashMap<>();
-                headers.put("x-api-key", (String) row[0]);
-                headers.put("user-agent", (String) row[0]);
+                headers.put((String) row[0], (String) row[2]);
+                headers.put((String) row[1], (String) row[2]);
                 client.validateCheck("testuser", "123456", headers);
 
                 HttpRequest[] recorded = mockServer.retrieveRecordedRequests(HttpRequest.request().withPath("/validate/check"));
                 assertEquals(1, recorded.length);
-                assertEquals("caller value " + row[0], List.of((String) row[1]), recorded[0].getHeader("X-API-Key"));
-                assertEquals("caller value " + row[0], List.of((String) row[2]), recorded[0].getHeader("User-Agent"));
+                String context = "caller header " + row[0] + ": " + row[2];
+                assertEquals(context, List.of((String) row[3]), recorded[0].getHeader("X-API-Key"));
+                assertEquals(context, List.of((String) row[4]), recorded[0].getHeader("User-Agent"));
             }
         }
     }

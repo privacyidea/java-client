@@ -72,6 +72,26 @@ public class TestJWTRefresh
     }
 
     /**
+     * The refresh counts from the start of the /auth request, like the local expiry. So the time of the request is
+     * subtracted, rounded up to whole seconds.
+     */
+    @Test
+    public void nextRefreshTable()
+    {
+        long ms = TimeUnit.MILLISECONDS.toNanos(1);
+        long[][] table = {
+                // validity, request time in ms, expected wait
+                {10, 0, 8}, {10, 1, 7}, {10, 1000, 7}, {10, 1001, 6}, {10, 3000, 5}, {10, 7500, 1}, {10, 60_000, 1},
+                {3600, 200, 3539}, {3600, -5, 3540}, {300, 2500, 237},
+                };
+        for (long[] row : table)
+        {
+            assertEquals("validity " + row[0] + ", request " + row[1] + " ms", row[2],
+                         PrivacyIDEA.nextRefreshSeconds(row[0], row[1] * ms));
+        }
+    }
+
+    /**
      * Only a refused login makes the wait longer. After each refusal, the wait doubles, up to the maximum. Any other
      * failure, for example no answer during a restart of privacyIDEA, waits the minimum and keeps the wait for refusals.
      */

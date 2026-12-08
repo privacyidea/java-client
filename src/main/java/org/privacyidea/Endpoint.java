@@ -295,12 +295,16 @@ public class Endpoint
     }
 
     /**
+     * The check uses the same rules as addHeader, so it is true only for a header that is sent. The name check is
+     * necessary, because equalsIgnoreCase also matches non-ASCII letters, for example the Kelvin sign for "K".
+     *
      * @return true if the headers of the caller have the header with this name and a value that is sent
      */
     private static boolean callerSends(Map<String, String> headers, String name)
     {
         return headers != null && headers.entrySet().stream()
-                                         .anyMatch(e -> name.equalsIgnoreCase(e.getKey()) && isValidHeaderValue(e.getValue()));
+                                         .anyMatch(e -> name.equalsIgnoreCase(e.getKey()) && isValidHeaderName(e.getKey())
+                                                        && isValidHeaderValue(e.getValue()));
     }
 
     /**

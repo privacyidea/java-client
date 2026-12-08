@@ -226,7 +226,8 @@ public class TestParserErrors
     }
 
     /**
-     * Only an AuthError of privacyIDEA is a refused login: 403, 4031 to 4033, or 4304 to 4307.
+     * Only an AuthError of privacyIDEA is a refused login: 403, 4031 to 4033, or 4304 to 4307. Other codes, also
+     * unknown codes next to them, are no refusal.
      */
     @Test
     public void loginRefusedTable()
@@ -234,7 +235,8 @@ public class TestParserErrors
         Object[][] table = {
                 {403, true}, {4031, true}, {4032, true}, {4033, true}, {4304, true}, {4307, true},
                 {0, false}, {401, false}, {404, false}, {500, false}, {-500, false}, {905, false}, {4040, false},
-                {303, false}, {601, false},
+                {303, false}, {601, false}, {4030, false}, {4034, false}, {4039, false}, {4300, false},
+                {4303, false}, {4308, false}, {4399, false}, {430, false},
                 };
         for (Object[] row : table)
         {
