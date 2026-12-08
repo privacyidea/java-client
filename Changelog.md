@@ -1,19 +1,59 @@
 # Changelog
 
-### 1.7.0 - 8 December 2026
-* New builder option `apiKey(String)`: the key is sent in the `X-API-Key` header with every request, also
-  with the service account login, `/validate/initialize` and `/validate/polltransaction`. An `X-API-Key` header that
-  the caller passes for a single request is sent instead. The key is never logged.
+### Unreleased
+Changes that a caller must handle:
 * `build()` refuses a server URL that is not an http or https URL, for example a URL without `https://`. It also
   refuses a URL with a query or a fragment, because each request appends its endpoint to the URL. Before, such a
   client was built, and every request failed or went to the wrong path. The message of the exception does not
   contain the URL.
-* The builder removes whitespace around the server URL, as it does for the API key.
+* `build()` refuses an `httpTimeoutMs` below 1, because OkHttp reads 0 as "no timeout". It also refuses a proxy port
+  outside 1 to 65535 if a proxy host is set. A null or blank proxy host means no proxy.
 * `ChallengeStatus` has the new value `cancelled`. privacyIDEA 3.14 and later reports it from `pollTransaction` when
   the user stopped a push that the user triggered. Before, the client gave `none` for this status. A caller that
   handles `declined` must also handle `cancelled`.
-* `getTokenInfo` now sends the configured realm. Before, privacyIDEA found the user in its default realm, so the
-  token list could belong to a different user with the same login name.
+* `getTokenInfo` returns null for an error answer of privacyIDEA, for example a 401 because the login of the service
+  account failed. Before, it returned an empty list, which looked like a user without tokens.
+* `getRememberDeviceCapability` returns `FALSE` for an error answer only if the error is 4033 (no valid API key).
+  Any other error returns null, so that the caller asks again later. Before, every error answer returned `FALSE`.
+* `validateCheckWebAuthn`, `validateCheckPasskey` and `validateCheckCompletePasskeyRegistration` return null if the
+  response from the browser is not a JSON object. They send no request then. Before, they threw an exception.
+
+Other changes:
+* New builder option `apiKey(String)`: the key is sent in the `X-API-Key` header with every request, also
+  with the service account login, `/validate/initialize` and `/validate/polltransaction`. An `X-API-Key` header that
+  the caller passes for a single request is sent instead, if the client can send it. The key is never logged.
+* The builder removes whitespace around the server URL, as it does for the API key.
+* `getTokenInfo`, `tokenRollout`, `tokenInit` and `validateCheckCompletePasskeyRegistration` send the configured
+  realm. Before, privacyIDEA found the user in its default realm. So the token list could belong to a different user
+  with the same login name, and a new token could go to that user.
+* The log of a server answer hides the values of the fields `link`, `image`, `img`, `googleurl`, `oath`, `oathurl`,
+  `otpkey`, `pushurl` and `enrollment_credential`. An enrollment answer has the seed of the new token in these
+  fields. The rest of the answer is still logged, and an empty value stays visible. The client formats the answer
+  for the log only if a logger is set and the log is on.
+* A header with a name or a value that HTTP does not allow is not sent, for example a value with a line break or a
+  non-ASCII character. Before, OkHttp threw an exception and the request failed. The log names the header, but never
+  shows its value. A `User-Agent` or `X-API-Key` header of the caller that is not sent, or that has a null value, does
+  not replace the configured value.
+* The JWT of the service account:
+  * The client gets the validity from the expiry and the server time in the `/auth` answer. A local clock that is
+    ahead or behind no longer changes when the client refreshes the JWT.
+  * The refresh comes 60 seconds before the expiry. For a validity under 5 minutes, it comes at 80 % of the validity.
+  * While the refresh waits for its answer, `getJWT()` returns the current JWT if it is still valid. Before, every
+    request waited for the refresh.
+  * The client decodes the JWT payload as base64url. Before, a payload with `-` or `_` failed.
+  * A failed login logs the error code and message of privacyIDEA. If privacyIDEA refused the login, for example
+    for a wrong password, the wait for the next try doubles after each refusal, from 10 seconds up to 10 minutes. Any
+    other failure, for example no answer, retries after 10 seconds.
+* A passkey registration in `multi_challenge` fills only `passkeyRegistration`. Before, it also filled
+  `passkeyChallenge`, so a caller could start a passkey login with the registration data. `hasChallenges()` returns
+  true for a response with a passkey registration.
+* If the parse of an answer fails after it read a success, the response has `value` false and the authentication
+  status `NONE`. `authenticationSuccessful()` returns false for every response with an error.
+* The FIDO2 parsers log a fixed text for browser input that is not a JSON object, and never a part of the input.
+* `validateCheckWebAuthn`, `validateCheckPasskey`, `validateCheckCompletePasskeyRegistration` and `triggerChallenges`
+  accept null for the headers.
+* `formatJson` returns the text unchanged if it is not a JSON object, and never throws.
+* Deprecated `IPIPollTransactionCallback` and `PIConstants.WEBAUTHN_PARAMETERS`. The client does not use them.
 
 ### 1.6.0 - 1 October 2026
 * Updated the bundled OkHttp to 5.4.0, kotlin-stdlib to 2.4.0 and okio to 3.18.2. OkHttp and okio are now

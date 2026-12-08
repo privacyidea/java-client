@@ -16,6 +16,11 @@
  */
 package org.privacyidea;
 
+/**
+ * @deprecated No method of the client calls this interface since asyncPollTransaction was removed. Use
+ * {@link PrivacyIDEA#pollTransaction(String)}. This interface will be removed in a later version.
+ */
+@Deprecated
 public interface IPIPollTransactionCallback
 {
     /**

@@ -119,6 +119,12 @@ public class TestPasskey
         assertFalse(r.passkeyRegistration.isEmpty());
         assertTrue(r.passkeyRegistration.contains("pubKeyCredParams"));
         assertEquals("09946345496043966598", r.transactionID);
+        // A registration is neither a passkey login nor an OTP challenge. The response still has a challenge to answer.
+        assertTrue(r.passkeyChallenge.isEmpty());
+        assertTrue(r.multiChallenge.isEmpty());
+        assertNull(r.otpTransactionId());
+        assertFalse(r.triggeredTokenTypes().contains("passkey"));
+        assertTrue(r.hasChallenges());
     }
 
     /**

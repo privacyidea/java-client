@@ -25,6 +25,7 @@ import org.mockserver.model.HttpRequest;
 import org.mockserver.model.HttpResponse;
 import org.mockserver.model.MediaType;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -49,6 +50,53 @@ public class TestClientLifecycle
         catch (IllegalArgumentException expected)
         {
             // ok
+        }
+    }
+
+    /**
+     * A timeout below 1 ms fails at build(), because OkHttp reads 0 as no timeout and throws for a negative value. A proxy
+     * port outside 1 to 65535 fails if a proxy host is set. A null or blank host means no proxy, whatever the port.
+     */
+    @Test
+    public void buildChecksTimeoutAndProxy() throws IOException
+    {
+        Object[][] table = {
+                // timeout, proxy host, proxy port, expected error (null: build() works)
+                {0, null, 0, "httpTimeoutMs must be at least 1"},
+                {-1, null, 0, "httpTimeoutMs must be at least 1"},
+                {Integer.MIN_VALUE, null, 0, "httpTimeoutMs must be at least 1"},
+                {1, null, 0, null},
+                {30000, null, 0, null},
+                {30000, "", -5, null},
+                {30000, "   ", 0, null},
+                {30000, "proxy.example.org", 0, "proxyPort must be from 1 to 65535"},
+                {30000, "proxy.example.org", -1, "proxyPort must be from 1 to 65535"},
+                {30000, "proxy.example.org", 65536, "proxyPort must be from 1 to 65535"},
+                {30000, "proxy.example.org", 1, null},
+                {30000, " proxy.example.org ", 65535, null},
+                };
+        for (Object[] row : table)
+        {
+            PrivacyIDEA.Builder builder = PrivacyIDEA.newBuilder("https://127.0.0.1:1080", "test")
+                                                     .httpTimeoutMs((int) row[0])
+                                                     .proxy((String) row[1], (int) row[2]);
+            String context = "timeout " + row[0] + ", proxy '" + row[1] + "':" + row[2];
+            if (row[3] == null)
+            {
+                builder.build().close();
+            }
+            else
+            {
+                try
+                {
+                    builder.build().close();
+                    fail("expected IllegalArgumentException for " + context);
+                }
+                catch (IllegalArgumentException e)
+                {
+                    assertEquals(context, row[3], e.getMessage());
+                }
+            }
         }
     }
 

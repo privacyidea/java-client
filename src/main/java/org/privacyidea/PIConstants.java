@@ -63,6 +63,8 @@ public class PIConstants
     public static final String CHALLENGE_STATUS = "challenge_status";
     public static final String JWT = "jwt";
     public static final String JWT_EXPIRATION_TIME = "jwt_expiration_time";
+    // Seconds from the time of the server answer to the expiration of the JWT
+    public static final String JWT_VALIDITY = "jwt_validity";
     public static final String TYPE = "type";
     public static final String TRANSACTION_ID = "transaction_id";
     public static final String REALM = "realm";
@@ -115,7 +117,11 @@ public class PIConstants
     public static final String AUTHENTICATOR_ATTACHMENT = "authenticatorAttachment";
     public static final String ATTESTATION_OBJECT = "attestationObject";
 
-    // These will be excluded from url encoding
+    /**
+     * @deprecated The client does not use this list. Every parameter is encoded once by OkHttp. This constant will be
+     * removed in a later version.
+     */
+    @Deprecated
     public static final List<String> WEBAUTHN_PARAMETERS = Arrays.asList(CREDENTIALID, CLIENTDATA, SIGNATUREDATA, AUTHENTICATORDATA,
                                                                          USERHANDLE, ASSERTIONCLIENTEXTENSIONS, CREDENTIAL_ID, RAW_ID,
                                                                          AUTHENTICATOR_ATTACHMENT, ATTESTATION_OBJECT);

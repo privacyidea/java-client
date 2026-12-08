@@ -16,7 +16,6 @@
  */
 package org.privacyidea;
 
-import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -31,6 +30,7 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.privacyidea.PIConstants.ASSERTIONCLIENTEXTENSIONS;
 import static org.privacyidea.PIConstants.ATTESTATION_OBJECT;
@@ -56,6 +56,7 @@ import static org.privacyidea.PIConstants.INFO;
 import static org.privacyidea.PIConstants.JSONRPC;
 import static org.privacyidea.PIConstants.JWT;
 import static org.privacyidea.PIConstants.JWT_EXPIRATION_TIME;
+import static org.privacyidea.PIConstants.JWT_VALIDITY;
 import static org.privacyidea.PIConstants.LINK;
 import static org.privacyidea.PIConstants.MAXFAIL;
 import static org.privacyidea.PIConstants.MESSAGE;
@@ -86,6 +87,11 @@ import static org.privacyidea.PIConstants.VERSION_NUMBER;
 
 public class JSONParser
 {
+    // The error of privacyIDEA for a request without a valid API key (AUTHENTICATE_AUTH_HEADER)
+    private static final int ERROR_CODE_NO_API_CLIENT = 4033;
+    // The codes of the AuthError of privacyIDEA: AUTHENTICATE, AUTHENTICATE_WRONG_CREDENTIALS, ..._MISSING_USERNAME,
+    // ..._AUTH_HEADER, ..._DECODING_ERROR, ..._TOKEN_EXPIRED, ..._MISSING_RIGHT and ..._ILLEGAL_METHOD
+    private static final Set<Integer> LOGIN_REFUSED_CODES = Set.of(403, 4031, 4032, 4033, 4304, 4305, 4306, 4307);
     private final PrivacyIDEA privacyIDEA;
 
     public JSONParser(PrivacyIDEA privacyIDEA)
@@ -93,8 +99,14 @@ public class JSONParser
         this.privacyIDEA = privacyIDEA;
     }
 
+    // Fields of a privacyIDEA answer whose values can contain a secret, so the log shows them as <hidden>. An enrollment
+    // answer of /validate/check (enroll_via_multichallenge) has the otpauth URL with the seed in link, the same URL as a
+    // QR code in image, and for push the enrollment credential in both. /token/init has googleurl, oath, otpkey, pushurl.
+    private static final Set<String> SECRET_FIELDS = Set.of("link", "image", "img", "googleurl", "oath", "oathurl", "otpkey",
+                                                            "pushurl", "enrollment_credential");
+
     /**
-     * Format a json string with indentation.
+     * Format a json string with indentation. A body that is not a JSON object is returned as it is.
      *
      * @param json json string
      * @return formatted json string
@@ -105,20 +117,73 @@ public class JSONParser
         {
             return "";
         }
+        JsonObject obj = parseObject(json);
+        return obj == null ? json : new GsonBuilder().setPrettyPrinting().create().toJson(obj);
+    }
 
-        JsonObject obj;
-        Gson gson = new GsonBuilder().setPrettyPrinting().setLenient().create();
+    /**
+     * Format a server answer for the log. The values of fields that can contain a secret are replaced with
+     * "&lt;hidden&gt;", so the log shows that they are there. A body that is not a JSON object is logged without control
+     * characters. This method never throws.
+     *
+     * @param body body of a server answer
+     * @return text for the log
+     */
+    String formatJsonForLog(String body)
+    {
+        if (body == null || body.isEmpty())
+        {
+            return "";
+        }
+        JsonObject obj = parseObject(body);
+        if (obj == null)
+        {
+            return Endpoint.sanitizeForLog(body);
+        }
+        return new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(hideSecrets(obj));
+    }
+
+    private static JsonElement hideSecrets(JsonElement element)
+    {
+        if (element.isJsonObject())
+        {
+            JsonObject masked = new JsonObject();
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet())
+            {
+                JsonElement value = entry.getValue();
+                boolean empty = value.isJsonNull() || (value.isJsonPrimitive() && value.getAsString().isEmpty());
+                boolean secret = SECRET_FIELDS.contains(entry.getKey()) && !empty;
+                masked.add(entry.getKey(), secret ? new JsonPrimitive("<hidden>") : hideSecrets(value));
+            }
+            return masked;
+        }
+        if (element.isJsonArray())
+        {
+            JsonArray masked = new JsonArray();
+            element.getAsJsonArray().forEach(e -> masked.add(hideSecrets(e)));
+            return masked;
+        }
+        return element;
+    }
+
+    /**
+     * @return the JSON object in the text, or null if the text is not a JSON object. Never throws.
+     */
+    private static JsonObject parseObject(String json)
+    {
+        if (json == null)
+        {
+            return null;
+        }
         try
         {
-            obj = JsonParser.parseString(json).getAsJsonObject();
+            JsonElement element = JsonParser.parseString(json);
+            return element.isJsonObject() ? element.getAsJsonObject() : null;
         }
-        catch (JsonSyntaxException e)
+        catch (RuntimeException e)
         {
-            privacyIDEA.error(e.getMessage());
-            return json;
+            return null;
         }
-
-        return gson.toJson(obj);
     }
 
     /**
@@ -137,17 +202,35 @@ public class JSONParser
                 // JsonSyntaxException, which must be caught here so the method honours its "null on error"
                 // contract instead of propagating.
                 JsonObject obj = JsonParser.parseString(serverResponse).getAsJsonObject();
-                String jwt = obj.getAsJsonObject(RESULT).getAsJsonObject(VALUE).getAsJsonPrimitive(TOKEN).getAsString();
+                JsonObject result = obj.getAsJsonObject(RESULT);
+                JsonElement errElem = result == null ? null : result.get(ERROR);
+                if (errElem != null && errElem.isJsonObject())
+                {
+                    // For example a wrong password of the service account. Code and message contain no secret.
+                    JsonObject errObj = errElem.getAsJsonObject();
+                    privacyIDEA.error("The service account login failed: " + getInt(errObj, CODE) + " "
+                                      + Endpoint.sanitizeForLog(getString(errObj, MESSAGE)));
+                    return null;
+                }
+                String jwt = result.getAsJsonObject(VALUE).getAsJsonPrimitive(TOKEN).getAsString();
                 var parts = jwt.split("\\.");
-                String dec = new String(Base64.getDecoder().decode(parts[1]), StandardCharsets.UTF_8);
+                // A JWT is base64url encoded, without padding
+                String dec = new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8);
 
-                // Extract the expiration date from the token (epoch seconds -> long, so it is 2038-safe).
+                // Extract the expiration date from the token (epoch seconds -> long, so it is 2038-safe). The validity
+                // uses the time of the server in the same answer, so it does not depend on the local clock.
                 long responseTime = obj.getAsJsonPrimitive(TIME).getAsLong();
                 long expirationTime = JsonParser.parseString(dec).getAsJsonObject().getAsJsonPrimitive(EXP).getAsLong();
-                long difference = expirationTime - responseTime;
-                privacyIDEA.log("JWT Validity: " + difference / 60 + " minutes. Token expires at: " + new Date(expirationTime * 1000L));
+                long validity = expirationTime - responseTime;
+                if (validity <= 0)
+                {
+                    privacyIDEA.error("The JWT of the service account expired before the server sent it.");
+                    return null;
+                }
+                privacyIDEA.log("JWT Validity: " + validity + " seconds. Token expires at: " + new Date(expirationTime * 1000L));
 
-                return new LinkedHashMap<>(Map.of(JWT, jwt, JWT_EXPIRATION_TIME, String.valueOf(expirationTime)));
+                return new LinkedHashMap<>(Map.of(JWT, jwt, JWT_EXPIRATION_TIME, String.valueOf(expirationTime),
+                                                  JWT_VALIDITY, String.valueOf(validity)));
             }
             catch (Exception e)
             {
@@ -309,14 +392,17 @@ public class JSONParser
                     String transactionID = getString(challenge, TRANSACTION_ID);
                     String type = getString(challenge, TYPE);
 
-                    if (challenge.has(PASSKEY_REGISTRATION))
-                    {
-                        response.passkeyRegistration = challenge.get(PASSKEY_REGISTRATION).toString();
-                    }
                     String link = getString(challenge, LINK);
                     if (response.enrollmentLink == null || response.enrollmentLink.isEmpty())
                     {
                         response.enrollmentLink = link;
+                    }
+                    if (challenge.has(PASSKEY_REGISTRATION))
+                    {
+                        // A registration is not a challenge to answer. It is neither a passkey login nor an OTP
+                        // challenge, so it does not go to passkeyChallenge or multiChallenge.
+                        response.passkeyRegistration = challenge.get(PASSKEY_REGISTRATION).toString();
+                        continue;
                     }
 
                     if (TOKEN_TYPE_WEBAUTHN.equals(type))
@@ -353,6 +439,9 @@ public class JSONParser
         {
             privacyIDEA.error(e);
             response.error = new PIError(CLIENT_ERROR_CODE, "The privacyIDEA server returned an unexpected response.");
+            // A response with an error never reports a success
+            response.value = false;
+            response.authentication = AuthenticationStatus.NONE;
         }
         return response;
     }
@@ -401,52 +490,53 @@ public class JSONParser
      * Parse the response of the /token endpoint into a list of objects.
      *
      * @param serverResponse response of the server.
-     * @return list of token info objects or null
+     * @return list of token info objects, or null if the answer is not a successful token list. An error answer, for
+     * example a 401 of an expired JWT, gives null, so that it does not look like a user without tokens.
      */
     List<TokenInfo> parseTokenInfoList(String serverResponse)
     {
-        if (serverResponse == null || serverResponse.isEmpty())
+        JsonObject object = parseObject(serverResponse);
+        if (object == null)
         {
+            if (serverResponse != null && !serverResponse.isEmpty())
+            {
+                privacyIDEA.error("The token list from privacyIDEA is not a JSON object.");
+            }
             return null;
         }
-
-        List<TokenInfo> ret = new ArrayList<>();
-        JsonObject object;
-        try
-        {
-            object = JsonParser.parseString(serverResponse).getAsJsonObject();
-        }
-        catch (JsonSyntaxException e)
-        {
-            privacyIDEA.error(e);
-            return ret;
-        }
-
         try
         {
             JsonObject result = object.getAsJsonObject(RESULT);
-            if (result != null)
+            JsonObject value = result == null || !getBoolean(result, STATUS) ? null : result.getAsJsonObject(VALUE);
+            JsonArray tokens = value == null ? null : value.getAsJsonArray(TOKENS);
+            if (tokens == null)
             {
-                JsonObject value = result.getAsJsonObject(VALUE);
-
-                if (value != null)
-                {
-                    JsonArray tokens = value.getAsJsonArray(TOKENS);
-                    if (tokens != null)
-                    {
-                        List<TokenInfo> infos = new ArrayList<>();
-                        tokens.forEach(jsonValue -> infos.add(parseSingleTokenInfo(jsonValue.toString())));
-                        ret = infos;
-                    }
-                }
+                privacyIDEA.error("privacyIDEA sent no token list: " + Endpoint.sanitizeForLog(errorText(result)));
+                return null;
             }
+            List<TokenInfo> infos = new ArrayList<>();
+            tokens.forEach(jsonValue -> infos.add(parseSingleTokenInfo(jsonValue.toString())));
+            return infos;
         }
         catch (RuntimeException e)
         {
-            // A wrongly-typed result/value/tokens node: return whatever was collected rather than throwing.
-            privacyIDEA.error(e);
+            // A wrongly-typed result/value/tokens node
+            privacyIDEA.error("The token list from privacyIDEA has an unexpected format.");
+            return null;
         }
-        return ret;
+    }
+
+    /**
+     * @return code and message of the error in the result, or a fixed text if there is none
+     */
+    private String errorText(JsonObject result)
+    {
+        JsonElement errElem = result == null ? null : result.get(ERROR);
+        if (errElem != null && errElem.isJsonObject())
+        {
+            return getInt(errElem.getAsJsonObject(), CODE) + " " + getString(errElem.getAsJsonObject(), MESSAGE);
+        }
+        return "no error in the answer";
     }
 
     /**
@@ -624,14 +714,11 @@ public class JSONParser
     Map<String, String> parseWebAuthnSignResponse(String json)
     {
         Map<String, String> params = new LinkedHashMap<>();
-        JsonObject obj;
-        try
+        // The text comes from the browser, so the log gets a fixed text and no part of it
+        JsonObject obj = parseObject(json);
+        if (obj == null)
         {
-            obj = JsonParser.parseString(json).getAsJsonObject();
-        }
-        catch (JsonSyntaxException e)
-        {
-            privacyIDEA.error("FIDO2 sign response has the wrong format: " + e.getLocalizedMessage());
+            privacyIDEA.error("The WebAuthn sign response is not a JSON object.");
             return null;
         }
 
@@ -657,14 +744,11 @@ public class JSONParser
     Map<String, String> parseFIDO2AuthenticationResponse(String json)
     {
         Map<String, String> params = new LinkedHashMap<>();
-        JsonObject obj;
-        try
+        // The text comes from the browser, so the log gets a fixed text and no part of it
+        JsonObject obj = parseObject(json);
+        if (obj == null)
         {
-            obj = JsonParser.parseString(json).getAsJsonObject();
-        }
-        catch (JsonSyntaxException e)
-        {
-            privacyIDEA.error("FIDO2 sign response has the wrong format: " + e.getLocalizedMessage());
+            privacyIDEA.error("The passkey sign response is not a JSON object.");
             return null;
         }
 
@@ -689,14 +773,39 @@ public class JSONParser
 
 
     /**
+     * privacyIDEA refuses a login with an AuthError: the code 403, 4031 to 4033, or 4304 to 4307. For example, a wrong
+     * password of the service account gives 4031. Another error, for example a database error during a restart, is no
+     * refusal. An unknown code is no refusal either, so that it never makes the wait for the next login longer.
+     *
+     * @param serverResponse body of an /auth answer
+     * @return true if the body is an error answer of privacyIDEA that refuses the login
+     */
+    boolean isLoginRefused(String serverResponse)
+    {
+        JsonObject obj = parseObject(serverResponse);
+        JsonElement result = obj == null ? null : obj.get(RESULT);
+        if (result == null || !result.isJsonObject())
+        {
+            return false;
+        }
+        JsonElement errElem = result.getAsJsonObject().get(ERROR);
+        if (errElem == null || !errElem.isJsonObject())
+        {
+            return false;
+        }
+        return LOGIN_REFUSED_CODES.contains(getInt(errElem.getAsJsonObject(), CODE));
+    }
+
+    /**
      * Parse the {@code remember_device} client capability from a {@code /validate/capabilities} body.
-     * Tri-state so the caller can distinguish "server says no" from "couldn't ask":
+     * The result has three states, so that the caller can tell "the server says no" from "the client could not ask":
      * <ul>
-     *   <li>{@code TRUE} / {@code FALSE} — a valid privacyIDEA JSON response: the advertised value, or
-     *       {@code FALSE} when the response carries no {@code capabilities.remember_device} (e.g. a 401
-     *       from an unidentified client, or a server without the policy).</li>
-     *   <li>{@code null} — the body is not a privacyIDEA JSON object (e.g. a 404 HTML page from a server
-     *       too old to have the endpoint, or a proxy error). Unknown: the caller should not cache it.</li>
+     *   <li>{@code TRUE} or {@code FALSE}: a successful answer gives the advertised value, or {@code FALSE} if it
+     *       has no {@code capabilities.remember_device}. The error 4033 of a client without a valid API key also
+     *       gives {@code FALSE}.</li>
+     *   <li>{@code null}: any other answer. For example, a body that is not a privacyIDEA JSON object (a 404 HTML
+     *       page from a server without the endpoint, or a proxy error), or another error, for example a database
+     *       error. The result is unknown, so the caller must not cache it.</li>
      * </ul>
      *
      * @param serverResponse the raw {@code /validate/capabilities} body (may be null/empty)
@@ -713,20 +822,30 @@ public class JSONParser
             // The capability sits inside the JSON-RPC envelope: result.value.capabilities.remember_device.
             JsonObject obj = JsonParser.parseString(serverResponse).getAsJsonObject();
             JsonObject result = obj.getAsJsonObject(RESULT);
-            if (result != null)
+            if (result == null)
             {
-                JsonElement valueElem = result.get(VALUE);
-                if (valueElem != null && valueElem.isJsonObject())
+                return null;
+            }
+            JsonElement errElem = result.get(ERROR);
+            if (errElem != null && errElem.isJsonObject())
+            {
+                // privacyIDEA identifies no API client. Any other error tells nothing about the capability.
+                return getInt(errElem.getAsJsonObject(), CODE) == ERROR_CODE_NO_API_CLIENT ? Boolean.FALSE : null;
+            }
+            if (!getBoolean(result, STATUS))
+            {
+                return null;
+            }
+            JsonElement valueElem = result.get(VALUE);
+            if (valueElem != null && valueElem.isJsonObject())
+            {
+                JsonObject capabilities = valueElem.getAsJsonObject().getAsJsonObject("capabilities");
+                if (capabilities != null && capabilities.has("remember_device"))
                 {
-                    JsonObject capabilities = valueElem.getAsJsonObject().getAsJsonObject("capabilities");
-                    if (capabilities != null && capabilities.has("remember_device"))
-                    {
-                        return getBoolean(capabilities, "remember_device");
-                    }
+                    return getBoolean(capabilities, "remember_device");
                 }
             }
-            // Valid privacyIDEA response, but the capability is not offered to this client
-            // (e.g. a 401 with no result.value, or a server without the policy).
+            // A successful answer without the capability: the server does not offer it to this client
             return Boolean.FALSE;
         }
         catch (RuntimeException e)
@@ -817,14 +936,11 @@ public class JSONParser
     public Map<String, String> parseFIDO2RegistrationResponse(String registrationResponse)
     {
         Map<String, String> params = new LinkedHashMap<>();
-        JsonObject obj;
-        try
+        // The text comes from the browser, so the log gets a fixed text and no part of it
+        JsonObject obj = parseObject(registrationResponse);
+        if (obj == null)
         {
-            obj = JsonParser.parseString(registrationResponse).getAsJsonObject();
-        }
-        catch (JsonSyntaxException e)
-        {
-            privacyIDEA.error("Passkey registration response is not JSON: " + e.getLocalizedMessage());
+            privacyIDEA.error("The passkey registration response is not a JSON object.");
             return null;
         }
 

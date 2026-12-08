@@ -172,19 +172,19 @@ public class Endpoint
         // Add the headers. A caller-supplied User-Agent (in the per-request headers) overrides the configured
         // default, so a single request can be marked as originating from a specific flow. Only add the default
         // when the caller did not provide one, to avoid sending two User-Agent headers.
-        boolean callerProvidedUserAgent = headers != null &&
-                                          headers.keySet().stream().anyMatch(h -> h.equalsIgnoreCase(HEADER_USER_AGENT));
+        // A caller header replaces the configured one only if it is sent. A null value or a value that HTTP does not
+        // allow is not sent, so the configured header is sent instead.
+        boolean callerProvidedUserAgent = callerSends(headers, HEADER_USER_AGENT);
         if (!callerProvidedUserAgent)
         {
-            requestBuilder.addHeader(HEADER_USER_AGENT, piConfig.userAgent);
+            addHeader(requestBuilder, HEADER_USER_AGENT, piConfig.userAgent);
         }
         // The configured API key identifies this client on every request. As with the User-Agent, an X-API-Key in
         // the per-request headers is sent instead, so the header is never sent twice.
-        boolean callerProvidedApiKey = headers != null &&
-                                       headers.keySet().stream().anyMatch(h -> h.equalsIgnoreCase(HEADER_X_API_KEY));
+        boolean callerProvidedApiKey = callerSends(headers, HEADER_X_API_KEY);
         if (!callerProvidedApiKey && piConfig.apiKey != null && !piConfig.apiKey.isEmpty())
         {
-            requestBuilder.addHeader(HEADER_X_API_KEY, piConfig.apiKey);
+            addHeader(requestBuilder, HEADER_X_API_KEY, piConfig.apiKey);
         }
         if (headers != null && !headers.isEmpty())
         {
@@ -192,11 +192,11 @@ public class Endpoint
                             {
                                 if (v == null)
                                 {
-                                    privacyIDEA.error("Unable to add header " + k + " because the value is null");
+                                    privacyIDEA.error("Unable to add header " + sanitizeForLog(k) + " because the value is null");
                                 }
                                 else
                                 {
-                                    requestBuilder.addHeader(k, v);
+                                    addHeader(requestBuilder, k, v);
                                 }
                             });
         }
@@ -243,11 +243,20 @@ public class Endpoint
             List<String> setCookies = new ArrayList<>(response.headers("Set-Cookie"));
             ResponseBody responseBody = response.body();
             String body = responseBody == null ? null : responseBody.string();
-            if (body != null
+            if (body != null && privacyIDEA.logEnabled()
                 && !privacyIDEA.logExcludedEndpoints().contains(endpoint)
                 && !PIConstants.ENDPOINT_AUTH.equals(endpoint))
             {
-                privacyIDEA.log(endpoint + " (" + response.code() + "):\n" + privacyIDEA.parser.formatJson(body));
+                // The answer is logged for debugging, with the values of secret fields hidden. The log line never
+                // fails the request.
+                try
+                {
+                    privacyIDEA.log(endpoint + " (" + response.code() + "):\n" + privacyIDEA.parser.formatJsonForLog(body));
+                }
+                catch (RuntimeException e)
+                {
+                    privacyIDEA.error("The answer of " + endpoint + " could not be logged.");
+                }
             }
             return new PIRequestResult(body, setCookies);
         }
@@ -270,10 +279,55 @@ public class Endpoint
     }
 
     /**
+     * Add a header that HTTP allows. OkHttp throws for a name or a value with a character that HTTP does not allow, for
+     * example a non-ASCII character or a line feed. Such a header is not sent, and the log names it, but never shows its
+     * value, which can be a secret.
+     */
+    private void addHeader(Request.Builder requestBuilder, String name, String value)
+    {
+        if (!isValidHeaderName(name) || !isValidHeaderValue(value))
+        {
+            privacyIDEA.error("The header " + sanitizeForLog(name) + " is not sent, because its name or value has a " +
+                              "character that HTTP does not allow.");
+            return;
+        }
+        requestBuilder.addHeader(name, value);
+    }
+
+    /**
+     * The check uses the same rules as addHeader, so it is true only for a header that is sent. The name check is
+     * necessary, because equalsIgnoreCase also matches non-ASCII letters, for example the Kelvin sign for "K".
+     *
+     * @return true if the headers of the caller have the header with this name and a value that is sent
+     */
+    private static boolean callerSends(Map<String, String> headers, String name)
+    {
+        return headers != null && headers.entrySet().stream()
+                                         .anyMatch(e -> name.equalsIgnoreCase(e.getKey()) && isValidHeaderName(e.getKey())
+                                                        && isValidHeaderValue(e.getValue()));
+    }
+
+    /**
+     * @return true if OkHttp accepts the name: not empty, and only visible ASCII characters
+     */
+    static boolean isValidHeaderName(String name)
+    {
+        return name != null && !name.isEmpty() && name.chars().allMatch(c -> c >= 0x21 && c <= 0x7e);
+    }
+
+    /**
+     * @return true if OkHttp accepts the value: only tab, space and visible ASCII characters
+     */
+    static boolean isValidHeaderValue(String value)
+    {
+        return value != null && value.chars().allMatch(c -> c == '\t' || (c >= 0x20 && c <= 0x7e));
+    }
+
+    /**
      * Strip CR/LF (and other control chars) from a value before it is written to the log, so an
      * attacker-influenced value (e.g. a username) cannot inject forged log lines.
      */
-    private static String sanitizeForLog(String value)
+    static String sanitizeForLog(String value)
     {
         if (value == null)
         {
