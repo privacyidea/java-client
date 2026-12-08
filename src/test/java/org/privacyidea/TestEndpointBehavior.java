@@ -31,7 +31,9 @@ import org.mockserver.model.HttpRequest;
 import org.mockserver.model.HttpResponse;
 import org.mockserver.model.MediaType;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -129,6 +131,211 @@ public class TestEndpointBehavior
 
         assertFalse("raw newline reached the log (forgeable)", allLogs().contains("evil\nINJECTED-LINE"));
         assertTrue("newline should be replaced by a space", allLogs().contains("user=evil INJECTED-LINE"));
+    }
+
+    private void respondWith(String body)
+    {
+        mockServer.when(HttpRequest.request().withMethod("POST").withPath("/validate/check"))
+                  .respond(HttpResponse.response().withBody(body));
+    }
+
+    /**
+     * An enrollment answer of /validate/check holds the seed of the new token in the otpauth link and in the QR code,
+     * and a push enrollment holds the enrollment credential. The log shows the answer, but not these values. An empty
+     * value stays visible, so the log shows that the field is empty.
+     */
+    @Test
+    public void enrollmentSecretsAreHiddenButTheAnswerIsLogged()
+    {
+        String qr = "data:image/png;base64,QRQRQRSECRET";
+        String link = "otpauth://totp/TOTP0001?secret=SEEDSEEDSEED&digits=6";
+        respondWith("{\"detail\":{\"image\":\"" + qr + "\",\"link\":\"" + link + "\"," +
+                    "\"enrollment_credential\":\"CREDCREDCRED\",\"message\":\"Scan the QR code\"," +
+                    "\"googleurl\":{\"img\":\"" + qr + "\",\"value\":\"" + link + "\"}," +
+                    "\"otpkey\":{\"value\":\"seed://SEEDSEEDSEED\",\"value_b32\":\"SEEDSEEDSEED\"}," +
+                    "\"multi_challenge\":[{\"image\":\"" + qr + "\",\"link\":\"" + link + "\",\"img\":\"\"," +
+                    "\"transaction_id\":\"4711\",\"type\":\"totp\",\"client_mode\":\"interactive\"}]," +
+                    "\"transaction_id\":\"4711\"}," +
+                    "\"result\":{\"status\":true,\"value\":false,\"authentication\":\"CHALLENGE\"}}");
+
+        PIResponse response = privacyIDEA.validateCheck("testuser", "123456");
+
+        String logs = allLogs();
+        assertTrue("the answer must be logged: " + logs, logs.contains("/validate/check (200):"));
+        assertTrue(logs.contains("Scan the QR code"));
+        assertTrue(logs.contains("\"transaction_id\": \"4711\""));
+        assertTrue(logs.contains("\"link\": \"<hidden>\""));
+        assertTrue(logs.contains("\"otpkey\": \"<hidden>\""));
+        assertTrue("an empty value stays visible", logs.contains("\"img\": \"\""));
+        for (String secret : new String[]{"SEEDSEEDSEED", "QRQRQRSECRET", "CREDCREDCRED"})
+        {
+            assertFalse(secret + " in the log: " + logs, logs.contains(secret));
+        }
+        // Only the log hides the values. The caller gets the answer as it is.
+        assertEquals(qr, response.image);
+        assertEquals(link, response.enrollmentLink);
+    }
+
+    /**
+     * A body that is not a JSON object is logged as text without control characters, and it does not fail the request.
+     */
+    @Test
+    public void bodyThatIsNotAnObjectIsLoggedWithoutControlCharacters()
+    {
+        for (String body : new String[]{"502 Bad Gateway\r\nINJECTED-LINE", "[1,2]", "5", "{\"open\":"})
+        {
+            mockServer.reset();
+            logMessages.clear();
+            respondWith(body);
+
+            PIResponse response = privacyIDEA.validateCheck("testuser", "123456");
+
+            assertNotNull("body: " + body, response);
+            assertNotNull("body: " + body, response.error);
+            assertFalse(response.authenticationSuccessful());
+            String logs = allLogs();
+            assertTrue("body: " + body + " log: " + logs, logs.contains("/validate/check (200):"));
+            assertFalse("raw line break in the log: " + logs, logs.contains("\nINJECTED-LINE") || logs.contains("\r"));
+            assertFalse("the log line failed: " + logs, logs.contains("could not be logged"));
+        }
+        assertTrue(allLogs().contains("{\"open\":"));
+    }
+
+    /**
+     * OkHttp throws for a header name or value with a character that HTTP does not allow. Such a header is not sent.
+     * The request goes out with the other headers, and the log names the header but never shows its value.
+     */
+    @Test
+    public void headerThatHttpDoesNotAllowIsSkipped()
+    {
+        respondOk();
+        Map<String, String> headers = new java.util.LinkedHashMap<>();
+        headers.put("X-Umlaut", "sécretvalue1");
+        headers.put("X-Linefeed", "secretvalue2\r\nX-Injected: yes");
+        headers.put("Bad Name", "secretvalue3");
+        headers.put("", "secretvalue4");
+        headers.put("X-Null\n", null);
+        headers.put("X-Good", "ok\tfine");
+
+        PIResponse response = privacyIDEA.validateCheck("testuser", "123456", headers);
+
+        assertNotNull(response);
+        HttpRequest[] recorded = mockServer.retrieveRecordedRequests(HttpRequest.request().withPath("/validate/check"));
+        assertEquals(1, recorded.length);
+        assertEquals("ok\tfine", recorded[0].getFirstHeader("X-Good"));
+        for (String name : new String[]{"X-Umlaut", "X-Linefeed", "X-Injected", "Bad Name"})
+        {
+            assertFalse(name + " was sent", recorded[0].containsHeader(name));
+        }
+        String logs = allLogs();
+        assertTrue(logs, logs.contains("The header X-Umlaut is not sent"));
+        assertTrue(logs, logs.contains("The header X-Linefeed is not sent"));
+        assertTrue(logs, logs.contains("The header Bad Name is not sent"));
+        assertTrue("the name of a null header is logged without control characters: " + logs,
+                   logs.contains("Unable to add header X-Null  because the value is null"));
+        assertFalse(logs.contains("X-Null\n"));
+        assertFalse("a header value in the log: " + logs, logs.contains("cretvalue"));
+    }
+
+    /**
+     * A caller header replaces the configured User-Agent or API key only if it is sent. For a null value or a value that
+     * HTTP does not allow, the configured header is sent.
+     */
+    @Test
+    public void configuredHeaderStaysIfTheCallerHeaderIsNotSent() throws Exception
+    {
+        respondOk();
+        try (PrivacyIDEA client = PrivacyIDEA.newBuilder("https://127.0.0.1:1080", "configured-agent")
+                                             .verifySSL(false)
+                                             .apiKey("configured-key")
+                                             .logger(capturingLogger)
+                                             .build())
+        {
+            Object[][] table = {
+                    // caller value, expected X-API-Key and User-Agent
+                    {null, "configured-key", "configured-agent"},
+                    {"k\u00e9y", "configured-key", "configured-agent"},
+                    {"key\r\nX-Injected: 1", "configured-key", "configured-agent"},
+                    {"caller-value", "caller-value", "caller-value"},
+                    };
+            for (Object[] row : table)
+            {
+                mockServer.clear(HttpRequest.request().withPath("/validate/check"), org.mockserver.model.ClearType.LOG);
+                Map<String, String> headers = new HashMap<>();
+                headers.put("x-api-key", (String) row[0]);
+                headers.put("user-agent", (String) row[0]);
+                client.validateCheck("testuser", "123456", headers);
+
+                HttpRequest[] recorded = mockServer.retrieveRecordedRequests(HttpRequest.request().withPath("/validate/check"));
+                assertEquals(1, recorded.length);
+                assertEquals("caller value " + row[0], List.of((String) row[1]), recorded[0].getHeader("X-API-Key"));
+                assertEquals("caller value " + row[0], List.of((String) row[2]), recorded[0].getHeader("User-Agent"));
+            }
+        }
+    }
+
+    /**
+     * The checks match what OkHttp accepts: visible ASCII for a name, and tab, space and visible ASCII for a value.
+     */
+    @Test
+    public void headerCheckTable()
+    {
+        Object[][] names = {{"X-Api-Key", true}, {"a", true}, {"!#$%&'*+-.^_`|~", true}, {"", false}, {null, false},
+                            {"Bad Name", false}, {"X\tTab", false}, {"Xé", false}, {"X\u007f", false}};
+        for (Object[] row : names)
+        {
+            assertEquals("name " + row[0], row[1], Endpoint.isValidHeaderName((String) row[0]));
+        }
+        Object[][] values = {{"", true}, {"a b\tc ~", true}, {null, false}, {"a\nb", false}, {"a\rb", false},
+                             {"é", false}, {"\u007f", false}, {"\u0000", false}};
+        for (Object[] row : values)
+        {
+            assertEquals("value " + row[0], row[1], Endpoint.isValidHeaderValue((String) row[0]));
+        }
+        // OkHttp agrees with the table
+        for (Object[] row : names)
+        {
+            if (row[0] != null)
+            {
+                assertEquals("OkHttp name " + row[0], row[1], okHttpAccepts((String) row[0], "v"));
+            }
+        }
+        for (Object[] row : values)
+        {
+            if (row[0] != null)
+            {
+                assertEquals("OkHttp value " + row[0], row[1], okHttpAccepts("X-Test", (String) row[0]));
+            }
+        }
+    }
+
+    private static boolean okHttpAccepts(String name, String value)
+    {
+        try
+        {
+            new okhttp3.Request.Builder().url("https://127.0.0.1").addHeader(name, value);
+            return true;
+        }
+        catch (IllegalArgumentException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Without a logger, or with the log turned off, the answer is not formatted for the log.
+     */
+    @Test
+    public void noLoggerMeansNoLog() throws Exception
+    {
+        try (PrivacyIDEA quiet = PrivacyIDEA.newBuilder("https://127.0.0.1:1080", "test").verifySSL(false).build();
+             PrivacyIDEA disabled = PrivacyIDEA.newBuilder("https://127.0.0.1:1080", "test").verifySSL(false)
+                                               .logger(capturingLogger).disableLog().build())
+        {
+            assertFalse(quiet.logEnabled());
+            assertFalse(disabled.logEnabled());
+            assertTrue(privacyIDEA.logEnabled());
+        }
     }
 
     @After

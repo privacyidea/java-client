@@ -79,6 +79,11 @@ public class PIResponse
 
     public boolean authenticationSuccessful()
     {
+        // A response with an error is never a success, also if the parse read a success before the error
+        if (error != null)
+        {
+            return false;
+        }
         if (authentication == AuthenticationStatus.ACCEPT && (multiChallenge == null || multiChallenge.isEmpty()))
         {
             return true;
@@ -145,9 +150,11 @@ public class PIResponse
 
     public boolean hasChallenges()
     {
+        // A passkey registration is in none of the other fields, but the user must answer it
         return (multiChallenge != null && !multiChallenge.isEmpty()) ||
                isNotBlank(mergedSignRequest()) ||
-               isNotBlank(passkeyChallenge);
+               isNotBlank(passkeyChallenge) ||
+               isNotBlank(passkeyRegistration);
     }
 
     private boolean isNotBlank(String str) {

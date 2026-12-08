@@ -22,12 +22,11 @@ public class TestJWT extends PILogImplementation implements org.mockserver.mock.
 {
     private ClientAndServer mockServer;
 
-    // Token validity. The client schedules its refresh 60s before expiry, so a validity of 62s makes it refresh
-    // roughly every 2s during the test - exercising several background refreshes.
-    private final int jwtValidityMs = 62_000;
+    // Token validity. The client refreshes at 80 % of a short validity, so a validity of 10 s gives a refresh after
+    // 8 s, inside the 12 s of the test.
+    private final int jwtValidityMs = 10_000;
     private final int mockServerResponseDelayMs = 1000;
-    // Deliberately NOT a multiple of the ~2s refresh cadence, so the reads in the loop are decoupled from the
-    // background refresh boundary instead of aliasing with it.
+    // Not a multiple of the refresh time, so the reads in the loop do not fall on the refresh.
     private final int loopSleepMs = 3000;
     private final int testIterations = 4;
 
@@ -89,9 +88,8 @@ public class TestJWT extends PILogImplementation implements org.mockserver.mock.
             }
         }
 
-        // The 62s-valid token never expires during the ~12s run, so the validity checks above cannot tell a working
-        // refresh from a dead one. Assert the background scheduler actually re-fetched the token: more than one /auth
-        // request must have reached the mock (the initial retrieval plus at least one scheduled refresh).
+        // The validity checks above cannot tell a working refresh from a dead one. Make sure that the scheduler fetched
+        // the token again: the first retrieval plus at least one refresh.
         HttpRequest[] authRequests = mockServer.retrieveRecordedRequests(HttpRequest.request().withPath(PIConstants.ENDPOINT_AUTH));
         assertTrue("expected background JWT refresh (> 1 /auth call), got " + authRequests.length, authRequests.length > 1);
     }

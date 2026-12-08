@@ -45,7 +45,7 @@ import static org.privacyidea.PIConstants.GENKEY;
 import static org.privacyidea.PIConstants.GET;
 import static org.privacyidea.PIConstants.HEADER_ORIGIN;
 import static org.privacyidea.PIConstants.JWT;
-import static org.privacyidea.PIConstants.JWT_EXPIRATION_TIME;
+import static org.privacyidea.PIConstants.JWT_VALIDITY;
 import static org.privacyidea.PIConstants.OTPKEY;
 import static org.privacyidea.PIConstants.PASS;
 import static org.privacyidea.PIConstants.PASSWORD;
@@ -68,8 +68,9 @@ public class PrivacyIDEA implements Closeable
     private final IPILogger log;
     private final IPISimpleLogger simpleLog;
     private final Endpoint endpoint;
-    // Written on the scheduler thread, read on request threads -> volatile for cross-thread visibility.
-    private volatile String jwt = null;
+    // The JWT and its expiry, in one immutable object, so that a reader never gets a JWT with the expiry of another one.
+    // Written on the scheduler thread, read on request threads.
+    private volatile JwtState jwtState = null;
     // Daemon scheduler so a forgotten close() cannot keep the JVM alive; single thread refreshes the JWT.
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1, r ->
     {
@@ -78,6 +79,13 @@ public class PrivacyIDEA implements Closeable
         return t;
     });
     private volatile CountDownLatch jwtRetrievalLatch;
+    // After privacyIDEA refused the service account login, the next try waits this long. The wait doubles after each
+    // refusal, up to the maximum, so that a wrong password does not send a login every few seconds. Any other failure,
+    // for example no answer during a restart of privacyIDEA, retries after the minimum wait. Only the scheduler thread
+    // uses this field.
+    static final long JWT_RETRY_MIN_SECONDS = 10;
+    static final long JWT_RETRY_MAX_SECONDS = 600;
+    private long jwtRetrySeconds = JWT_RETRY_MIN_SECONDS;
     final JSONParser parser;
     // Responses from these endpoints will not be logged (they carry secrets: the poll body is innocuous but
     // /auth carries the JWT and /token/init the generated seed). The list can be overwritten.
@@ -225,7 +233,8 @@ public class PrivacyIDEA implements Closeable
      * Check whether the request carries a valid "remember this device" cookie for the given user via
      * {@code POST /validate/remember_device}. This is a recognition check, not an authentication: it
      * sends no {@code pass}, never triggers a challenge, and is not an auth event server-side. The
-     * caller must supply the {@code X-API-Key} and the {@code pi_remember_device} cookie in {@code headers}.
+     * caller must supply the {@code pi_remember_device} cookie in {@code headers}. The endpoint needs the API key, which
+     * the client sends with every request if it is set with {@link Builder#apiKey(String)}.
      * <p>
      * On a hit the server rotates the cookie and returns a new {@code Set-Cookie} (surfaced via
      * {@link PIResponse#setCookieHeaders}); recognition is reported in {@link PIResponse#value} (mirrored
@@ -233,7 +242,7 @@ public class PrivacyIDEA implements Closeable
      * cookie. A grace-window duplicate answers {@code value=true} with no {@code Set-Cookie}.
      *
      * @param user    the username the cookie must be bound to
-     * @param headers request headers (must include {@code X-API-Key} and the {@code Cookie})
+     * @param headers request headers (must include the {@code Cookie})
      * @return the parsed response, or {@code null} on transport error
      */
     public PIResponse rememberDeviceCheck(String user, Map<String, String> headers)
@@ -254,10 +263,10 @@ public class PrivacyIDEA implements Closeable
      * Ask the server which capabilities it offers this API client via {@code GET /validate/capabilities}.
      * This is a client-level discovery hint (no user context): a {@code TRUE} result means the feature is
      * available to this client and worth attempting, not that it applies to every user — the per-user
-     * decision is still made at issuance / recognition. The caller must supply the {@code X-API-Key} in
-     * {@code headers} (the endpoint returns 401 to an unidentified client).
+     * decision is still made at issuance / recognition. The endpoint needs the API key, which the client sends with
+     * every request if it is set with {@link Builder#apiKey(String)}. It returns 401 to an unidentified client.
      *
-     * @param headers request headers (must include {@code X-API-Key})
+     * @param headers optional headers for the request
      * @return {@link Boolean#TRUE}/{@link Boolean#FALSE} for a definitive answer, or {@code null} if the
      * server could not be asked (transport error, or a server too old to have the endpoint) — see
      * {@link JSONParser#parseRememberDeviceCapability(String)}.
@@ -290,6 +299,12 @@ public class PrivacyIDEA implements Closeable
     public PIResponse validateCheckWebAuthn(String user, String transactionID, String webAuthnSignResponse, String origin,
                                             Map<String, String> additionalParams, Map<String, String> headers)
     {
+        // The sign response comes from the browser. If it is not a JSON object, nothing is sent.
+        Map<String, String> wanParams = parser.parseWebAuthnSignResponse(webAuthnSignResponse);
+        if (wanParams == null)
+        {
+            return null;
+        }
         Map<String, String> params = new LinkedHashMap<>(additionalParams == null ? Collections.emptyMap() : additionalParams);
         // Standard validateCheck data
         params.put(USER, user);
@@ -298,12 +313,11 @@ public class PrivacyIDEA implements Closeable
         appendRealm(params);
 
         // Additional WebAuthn data
-        Map<String, String> wanParams = parser.parseWebAuthnSignResponse(webAuthnSignResponse);
         params.putAll(wanParams);
 
         Map<String, String> hdrs = new LinkedHashMap<>();
         hdrs.put(HEADER_ORIGIN, origin);
-        hdrs.putAll(headers);
+        hdrs.putAll(headersOrEmpty(headers));
 
         PIRequestResult result = submitRequest(ENDPOINT_VALIDATE_CHECK, params, hdrs, false, POST);
         PIResponse piResponse = this.parser.parsePIResponse(result.body);
@@ -362,9 +376,15 @@ public class PrivacyIDEA implements Closeable
     public PIResponse validateCheckPasskey(String transactionID, String passkeyResponse, String origin,
                                            Map<String, String> additionalParams, Map<String, String> headers)
     {
+        // The passkey response comes from the browser. If it is not a JSON object, nothing is sent.
+        Map<String, String> passkeyParams = parser.parseFIDO2AuthenticationResponse(passkeyResponse);
+        if (passkeyParams == null)
+        {
+            return null;
+        }
         Map<String, String> params = new LinkedHashMap<>();
         params.put(TRANSACTION_ID, transactionID);
-        params.putAll(parser.parseFIDO2AuthenticationResponse(passkeyResponse));
+        params.putAll(passkeyParams);
         if (additionalParams != null)
         {
             params.putAll(additionalParams);
@@ -372,7 +392,7 @@ public class PrivacyIDEA implements Closeable
 
         Map<String, String> hdrs = new LinkedHashMap<>();
         hdrs.put(HEADER_ORIGIN, origin);
-        hdrs.putAll(headers);
+        hdrs.putAll(headersOrEmpty(headers));
 
         PIRequestResult result = submitRequest(ENDPOINT_VALIDATE_CHECK, params, hdrs, false, POST);
         PIResponse piResponse = this.parser.parsePIResponse(result.body);
@@ -400,16 +420,23 @@ public class PrivacyIDEA implements Closeable
     public PIResponse validateCheckCompletePasskeyRegistration(String transactionID, String serial, String username,
                                                                String registrationResponse, String origin, Map<String, String> headers)
     {
+        // The registration response comes from the browser. If it is not a JSON object, nothing is sent.
+        Map<String, String> registrationParams = parser.parseFIDO2RegistrationResponse(registrationResponse);
+        if (registrationParams == null)
+        {
+            return null;
+        }
         Map<String, String> params = new LinkedHashMap<>();
         params.put(TRANSACTION_ID, transactionID);
         params.put(SERIAL, serial);
         params.put(USER, username);
+        appendRealm(params);
         params.put(TYPE, TOKEN_TYPE_PASSKEY);
-        params.putAll(parser.parseFIDO2RegistrationResponse(registrationResponse));
+        params.putAll(registrationParams);
 
         Map<String, String> hdrs = new LinkedHashMap<>();
         hdrs.put(HEADER_ORIGIN, origin);
-        hdrs.putAll(headers);
+        hdrs.putAll(headersOrEmpty(headers));
 
         String response = runRequest(ENDPOINT_VALIDATE_CHECK, params, hdrs, false, POST);
         return this.parser.parsePIResponse(response);
@@ -439,7 +466,7 @@ public class PrivacyIDEA implements Closeable
             log("No service account configured. Cannot trigger challenges");
             return null;
         }
-        Map<String, String> headersCopy = new LinkedHashMap<>(headers);
+        Map<String, String> headersCopy = new LinkedHashMap<>(headersOrEmpty(headers));
         Map<String, String> params = new LinkedHashMap<>(additionalParams == null ? Collections.emptyMap() : additionalParams);
         params.put(USER, username);
         appendRealm(params);
@@ -538,7 +565,8 @@ public class PrivacyIDEA implements Closeable
      *
      * @param username the user whose tokens to list
      * @param headers  request headers to forward (e.g. Accept-Language, forwarded client headers)
-     * @return list of token info objects, or null if there is no service account
+     * @return list of token info objects, or null if there is no service account or the request failed. An error
+     * answer of privacyIDEA, for example a 401 because the service account login failed, also gives null.
      */
     public List<TokenInfo> getTokenInfo(String username, Map<String, String> headers)
     {
@@ -575,6 +603,8 @@ public class PrivacyIDEA implements Closeable
 
         Map<String, String> params = new LinkedHashMap<>();
         params.put(USER, username);
+        // Without the realm, privacyIDEA enrolls the token for the user of the same name in its default realm
+        appendRealm(params);
         params.put(TYPE, typeToEnroll);
         params.put(GENKEY, "1"); // Let the server generate the secret
 
@@ -602,6 +632,8 @@ public class PrivacyIDEA implements Closeable
 
         Map<String, String> params = new LinkedHashMap<>();
         params.put(USER, username);
+        // Without the realm, privacyIDEA enrolls the token for the user of the same name in its default realm
+        appendRealm(params);
         params.put(TYPE, typeToEnroll);
         params.put(OTPKEY, otpKey); // Import the secret
 
@@ -624,30 +656,69 @@ public class PrivacyIDEA implements Closeable
     }
 
     /**
+     * @return the headers, or an empty map for null. The headers of a request are optional.
+     */
+    private static Map<String, String> headersOrEmpty(Map<String, String> headers)
+    {
+        return headers == null ? Collections.emptyMap() : headers;
+    }
+
+    /**
+     * @return true if log messages go to a logger
+     */
+    boolean logEnabled()
+    {
+        return !configuration.disableLog && (this.log != null || this.simpleLog != null);
+    }
+
+    /**
+     * The JWT of the service account and the time when it expires, on the clock of System.nanoTime().
+     */
+    private static final class JwtState
+    {
+        final String jwt;
+        final long validUntilNanos;
+
+        JwtState(String jwt, long validUntilNanos)
+        {
+            this.jwt = jwt;
+            this.validUntilNanos = validUntilNanos;
+        }
+    }
+
+    /**
      * Retrieve the JWT from the /auth endpoint and schedule the next retrieval.
      */
     private void retrieveJWT()
     {
         log("Getting new JWT with service account...");
-        this.jwtRetrievalLatch = new CountDownLatch(1);
-        // Default: retry soon. Only a successful retrieval pushes this out to ~expiry-60s. Whatever happens,
-        // the finally block below ALWAYS schedules the next run, so a single failure (empty body, malformed
-        // /auth response, non-numeric expiry) can no longer permanently stop the refresh loop.
-        long nextDelaySeconds = 10;
+        CountDownLatch latch = new CountDownLatch(1);
+        this.jwtRetrievalLatch = latch;
+        // Whatever happens, the next run is ALWAYS scheduled below, so a single failure (empty body, malformed /auth
+        // response, non-numeric expiry) can never stop the refresh loop.
+        long nextDelaySeconds = JWT_RETRY_MIN_SECONDS;
         try
         {
+            long requestStart = System.nanoTime();
             String response = runRequest(ENDPOINT_AUTH, serviceAccountParam(), Collections.emptyMap(), false, POST);
             LinkedHashMap<String, String> jwtMap = (response == null) ? null : parser.getJWT(response);
-            if (jwtMap == null || jwtMap.get(JWT) == null)
+            if (jwtMap != null && jwtMap.get(JWT) != null)
             {
-                error("Failed to retrieve JWT: empty or invalid /auth response. Retrying in " + nextDelaySeconds + " seconds.");
+                // The validity comes from the server clock, so a local clock that is ahead or behind changes nothing.
+                // The local expiry counts from the start of the request, minus one second because the server sends
+                // whole seconds. So it is never later than the real one.
+                long validity = Long.parseLong(jwtMap.get(JWT_VALIDITY));
+                this.jwtState = new JwtState(jwtMap.get(JWT), requestStart + TimeUnit.SECONDS.toNanos(validity - 1));
+                nextDelaySeconds = refreshDelaySeconds(validity);
+                jwtRetrySeconds = JWT_RETRY_MIN_SECONDS;
             }
             else
             {
-                this.jwt = jwtMap.get(JWT);
-                long jwtExpiration = Long.parseLong(jwtMap.get(JWT_EXPIRATION_TIME));
-                // Schedule the next token retrieval to 1 min before expiration.
-                nextDelaySeconds = Math.max(1, jwtExpiration - 60 - (System.currentTimeMillis() / 1000L));
+                boolean refused = response != null && parser.isLoginRefused(response);
+                nextDelaySeconds = retryDelaySeconds(refused);
+                error("Failed to retrieve JWT: " + (refused ? "privacyIDEA refused the login of the service account."
+                                                            : "empty or invalid /auth response.") +
+                      " Retrying in " + nextDelaySeconds + " seconds.");
             }
         }
         catch (Exception e)
@@ -656,7 +727,7 @@ public class PrivacyIDEA implements Closeable
         }
         finally
         {
-            this.jwtRetrievalLatch.countDown();
+            latch.countDown();
         }
         try
         {
@@ -670,22 +741,70 @@ public class PrivacyIDEA implements Closeable
     }
 
     /**
+     * The wait after a failed retrieval of the JWT. Only a refused login makes the wait longer: after each refusal, the
+     * next one waits twice as long. Any other failure waits JWT_RETRY_MIN_SECONDS, so the client gets a new JWT soon
+     * after privacyIDEA is back. Only the scheduler thread calls this method.
+     *
+     * @param loginRefused true if privacyIDEA refused the login, for example for a wrong password
+     * @return the wait until the next try, in seconds
+     */
+    long retryDelaySeconds(boolean loginRefused)
+    {
+        if (!loginRefused)
+        {
+            return JWT_RETRY_MIN_SECONDS;
+        }
+        long delay = jwtRetrySeconds;
+        jwtRetrySeconds = nextRetrySeconds(jwtRetrySeconds);
+        return delay;
+    }
+
+    /**
+     * After each refused login, the wait for the next try doubles, up to JWT_RETRY_MAX_SECONDS.
+     *
+     * @param current the wait after the last refusal, in seconds
+     * @return the wait after the next refusal, in seconds
+     */
+    static long nextRetrySeconds(long current)
+    {
+        return Math.min(current * 2, JWT_RETRY_MAX_SECONDS);
+    }
+
+    /**
+     * The next refresh comes 60 seconds before the JWT expires. For a validity under 5 minutes, it comes at 80 % of the
+     * validity, so that a short jwt_validity policy does not make the client log in every second.
+     *
+     * @param validity seconds from the server answer to the expiry of the JWT
+     * @return seconds until the next refresh, at least 1
+     */
+    static long refreshDelaySeconds(long validity)
+    {
+        return Math.max(1, validity - Math.min(60, validity / 5));
+    }
+
+    /**
      * Get the JWT from the /auth endpoint using the service account.
      *
      * @return JWT as string or null on error.
      */
     public String getJWT()
     {
-        // Snapshot the volatile reference once. Null means no service account was configured (the constructor
-        // only kicks off retrieval when one is present), so there is no JWT flow — return null rather than NPE.
-        CountDownLatch latch = this.jwtRetrievalLatch;
-        if (latch == null)
+        // Without a service account, the constructor starts no retrieval, so there is no latch and no JWT
+        if (this.jwtRetrievalLatch == null)
         {
             return null;
         }
+        // The refresh starts before the JWT expires. Until then, the current JWT is used, so a request does not wait for
+        // the /auth request of the refresh.
+        JwtState current = this.jwtState;
+        if (current != null && System.nanoTime() - current.validUntilNanos < 0)
+        {
+            return current.jwt;
+        }
+        CountDownLatch latch = this.jwtRetrievalLatch;
         try
         {
-            // The refresh loop always keeps a retrieval scheduled, so we just wait for the in-flight one.
+            // No valid JWT: wait for the retrieval in flight, if there is one.
             latch.await();
         }
         catch (InterruptedException e)
@@ -694,7 +813,9 @@ public class PrivacyIDEA implements Closeable
             error("Error while waiting for JWT retrieval: " + e.getMessage());
             return null;
         }
-        return this.jwt;
+        // After a failed retrieval, this is the last JWT, also if it expired
+        JwtState state = this.jwtState;
+        return state == null ? null : state.jwt;
     }
 
     /**
@@ -707,8 +828,7 @@ public class PrivacyIDEA implements Closeable
     }
 
     /**
-     * Run a request in a thread of the thread pool. Then join that thread to the one that was calling this method.
-     * If the server takes longer to answer a request, the other requests do not have to wait.
+     * Run a request on the calling thread and return the body of the answer.
      *
      * @param path                  path to the endpoint of the privacyIDEA server
      * @param params                request parameters
@@ -929,7 +1049,7 @@ public class PrivacyIDEA implements Closeable
         }
 
         /**
-         * Set a realm that is appended to every request
+         * Set a realm that is sent with every request that names a user, and with the cancel of an enrollment.
          *
          * @param realm realm
          * @return Builder
@@ -1005,7 +1125,7 @@ public class PrivacyIDEA implements Closeable
         }
 
         /**
-         * Set the timeout for http requests in milliseconds.
+         * Set the timeout for http requests in milliseconds. It must be at least 1, because OkHttp reads 0 as "no timeout".
          *
          * @param httpTimeoutMs timeout in milliseconds
          * @return Builder
@@ -1017,10 +1137,10 @@ public class PrivacyIDEA implements Closeable
         }
 
         /**
-         * Set the proxy for the http requests.
+         * Set the proxy for the http requests. A null or blank host means no proxy.
          *
          * @param proxyHost proxy host
-         * @param proxyPort proxy port
+         * @param proxyPort proxy port, from 1 to 65535 if a host is set
          * @return Builder
          */
         public Builder proxy(String proxyHost, int proxyPort)
@@ -1064,6 +1184,16 @@ public class PrivacyIDEA implements Closeable
             {
                 throw new IllegalArgumentException("apiKey must contain only visible ASCII characters");
             }
+            // OkHttp reads 0 as no timeout, so a login could wait forever, and it throws for a negative value
+            if (httpTimeoutMs < 1)
+            {
+                throw new IllegalArgumentException("httpTimeoutMs must be at least 1");
+            }
+            String proxy = proxyHost == null ? "" : proxyHost.trim();
+            if (!proxy.isEmpty() && (proxyPort < 1 || proxyPort > 65535))
+            {
+                throw new IllegalArgumentException("proxyPort must be from 1 to 65535");
+            }
             PIConfig configuration = new PIConfig(serverURL, userAgent);
             configuration.realm = realm;
             configuration.verifySSL = verifySSL;
@@ -1073,7 +1203,7 @@ public class PrivacyIDEA implements Closeable
             configuration.apiKey = apiKey;
             configuration.disableLog = disableLog;
             configuration.httpTimeoutMs = httpTimeoutMs;
-            configuration.setProxy(proxyHost, proxyPort);
+            configuration.setProxy(proxy, proxyPort);
             return new PrivacyIDEA(configuration, logger, simpleLogBridge);
         }
     }
