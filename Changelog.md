@@ -19,6 +19,8 @@ Changes that a caller must handle:
   response from the browser is not a JSON object. They send no request then. Before, they threw an exception.
 
 Other changes:
+* Each GitHub release has the jar, its SBOM in CycloneDX JSON format and the SHA-256 checksums of both files. The SBOM
+  lists the libraries that the jar bundles.
 * New builder option `apiKey(String)`: the key is sent in the `X-API-Key` header with every request, also
   with the service account login, `/validate/initialize` and `/validate/polltransaction`. An `X-API-Key` header that
   the caller passes for a single request is sent instead, if the client can send it. The key is never logged.

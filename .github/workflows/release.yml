@@ -1,0 +1,100 @@
+# Publish a GitHub release when a version tag, for example v1.7.0, is pushed.
+# The release has the jar, its SBOM (CycloneDX JSON) and the SHA-256 checksums of both files.
+# The release notes are the section of Changelog.md for the version of the tag.
+#
+# To release the version 1.7.0:
+# 1. Set the version in pom.xml to 1.7.0.
+# 2. Rename the heading "### Unreleased" in Changelog.md to "### 1.7.0 - <date>".
+# 3. Merge these changes. Then tag the merge commit with v1.7.0, and push the tag.
+
+name: Release
+
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
+
+# One run at a time for each tag. A second push of the same tag waits for the first run.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish the release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release and upload its files
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          # No Maven cache: a release build must not restore a cache that a workflow with fewer
+          # permissions can write, for example build.yml for a pull request (zizmor: cache-poisoning).
+
+      # The tag v1.7.0 releases the version 1.7.0 in pom.xml. A tag on a SNAPSHOT version stops here.
+      - name: Check that the tag matches the version in pom.xml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          POM_VERSION=$(python3 -I -c 'import xml.etree.ElementTree as ET; print(ET.parse("pom.xml").getroot().findtext("{http://maven.apache.org/POM/4.0.0}version"))')
+          if [ "v$POM_VERSION" != "$TAG" ]; then
+            echo "::error::The tag $TAG does not match the version $POM_VERSION in pom.xml."
+            exit 1
+          fi
+
+      # The section starts at the heading "### 1.7.0 - <date>" or "### v1.7.0 - <date>" and ends at the next heading.
+      - name: Get the release notes from Changelog.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v version="${TAG#v}" '
+            /^### / {
+              if (found) exit
+              heading = substr($0, 5)
+              sub(/^v/, "", heading)
+              split(heading, words, " ")
+              if (words[1] == version) { found = 1; next }
+            }
+            found { print }
+          ' Changelog.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::Changelog.md has no section for ${TAG#v}. Add the heading '### ${TAG#v} - <date>'."
+            exit 1
+          fi
+          cat release-notes.md
+
+      # verify runs the tests, and makes the shaded jar and the SBOM
+      - name: Build and test
+        run: mvn -B verify
+
+      - name: Collect the release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          mkdir dist
+          cp target/privacyidea-java-client.jar "dist/privacyidea-java-client-$VERSION.jar"
+          cp target/bom.json "dist/privacyidea-java-client-$VERSION.cdx.json"
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file release-notes.md
