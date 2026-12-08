@@ -1,6 +1,6 @@
 # Changelog
 
-### 1.7.0 - 8 December 2026
+### Unreleased
 * New builder option `apiKey(String)`: the key is sent in the `X-API-Key` header with every request, also
   with the service account login, `/validate/initialize` and `/validate/polltransaction`. An `X-API-Key` header that
   the caller passes for a single request is sent instead. The key is never logged.
