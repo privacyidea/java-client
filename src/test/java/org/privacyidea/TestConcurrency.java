@@ -49,7 +49,8 @@ public class TestConcurrency
     private PrivacyIDEA privacyIDEA;
 
     private static final int CONCURRENCY = 50;
-    private static final int SERVER_DELAY_MS = 100;
+    // Long against the setup of 50 TLS connections, which took about 2.5 s on a slow CI runner
+    private static final int SERVER_DELAY_MS = 500;
 
     @Before
     public void setup()
@@ -92,8 +93,8 @@ public class TestConcurrency
         }
         assertEquals(CONCURRENCY, ok);
 
-        // Fully serialized would be ~CONCURRENCY * SERVER_DELAY_MS (= 5000ms). A generous ceiling well below
-        // that proves the requests overlapped rather than running one-at-a-time.
+        // Fully serialized would take at least CONCURRENCY * SERVER_DELAY_MS (= 25000 ms). A ceiling of half that proves
+        // that the requests overlapped and did not run one at a time.
         long serializedMs = (long) CONCURRENCY * SERVER_DELAY_MS;
         assertTrue("requests appear serialized (" + elapsed + "ms for " + CONCURRENCY + " calls)",
                    elapsed < serializedMs / 2);
