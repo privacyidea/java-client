@@ -20,8 +20,15 @@ package org.privacyidea;
 import java.io.IOException;
 
 import org.junit.Test;
+import org.mockserver.integration.ClientAndServer;
+import org.mockserver.model.HttpRequest;
+import org.mockserver.model.HttpResponse;
+import org.mockserver.model.MediaType;
 
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
@@ -56,6 +63,76 @@ public class TestClientLifecycle
         catch (IllegalArgumentException expected)
         {
             // ok
+        }
+    }
+
+    // Every request goes to serverURL + endpoint, so a URL that is not http or https fails at build(), not at each request
+    @Test
+    public void buildAcceptsOnlyHttpAndHttpsServerUrls()
+    {
+        // server URL, accepted
+        Object[][] table = {
+                {"https://pi.example.com", true},
+                {"http://127.0.0.1:5000", true},
+                {"https://pi.example.com/", true},
+                {"https://pi.example.com:8443/pi", true},
+                {"HTTPS://pi.example.com", true},
+                {"pi.example.com", false},
+                {"pi.example.com:5000", false},
+                {"ftp://pi.example.com", false},
+                {"https://", false},
+                {"https://pi.example.com:port", false},
+                {"https://pi.example.com /pi", false},
+                // Surrounding whitespace is removed
+                {"https://pi.example.com ", true},
+                {"\t https://pi.example.com/pi\n", true},
+                {" ", false},
+                {"https://user:secret@pi.example.com:port", false},
+                // Each request appends its endpoint to the URL. After a query or a fragment, the endpoint is not in the path.
+                {"https://pi.example.com?", false},
+                {"https://pi.example.com?x=1", false},
+                {"https://pi.example.com/pi?x=1", false},
+                {"https://pi.example.com#", false},
+                {"https://pi.example.com#x", false},
+                {"https://user:secret@pi.example.com?x", false},
+                };
+        for (Object[] row : table)
+        {
+            String url = (String) row[0];
+            try
+            {
+                PrivacyIDEA.newBuilder(url, "test").verifySSL(false).logger(new PILogImplementation()).build().close();
+                assertTrue(url + " was refused", (Boolean) row[1]);
+            }
+            catch (IllegalArgumentException e)
+            {
+                assertFalse(url + " was accepted", (Boolean) row[1]);
+                assertFalse("the message shows the URL", e.getMessage().contains("secret") || e.getMessage().contains("pi.example"));
+            }
+            catch (IOException e)
+            {
+                fail(e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    public void requestsGoToTheServerUrlWithoutSurroundingWhitespace() throws IOException
+    {
+        ClientAndServer mockServer = ClientAndServer.startClientAndServer(1080);
+        try (PrivacyIDEA privacyIDEA = PrivacyIDEA.newBuilder(" https://127.0.0.1:1080\n", "test")
+                                                  .verifySSL(false)
+                                                  .logger(new PILogImplementation())
+                                                  .build())
+        {
+            mockServer.when(HttpRequest.request().withMethod("POST").withPath("/validate/check"))
+                      .respond(HttpResponse.response().withContentType(MediaType.APPLICATION_JSON).withBody(Utils.matchingOneToken()));
+
+            assertNotNull(privacyIDEA.validateCheck("testuser", "123456"));
+        }
+        finally
+        {
+            mockServer.stop();
         }
     }
 

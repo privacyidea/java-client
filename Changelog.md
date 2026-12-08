@@ -1,6 +1,17 @@
 # Changelog
 
 ### Unreleased
+* New builder option `apiKey(String)`: the key is sent in the `X-API-Key` header with every request, also
+  with the service account login, `/validate/initialize` and `/validate/polltransaction`. An `X-API-Key` header that
+  the caller passes for a single request is sent instead. The key is never logged.
+* `build()` refuses a server URL that is not an http or https URL, for example a URL without `https://`. It also
+  refuses a URL with a query or a fragment, because each request appends its endpoint to the URL. Before, such a
+  client was built, and every request failed or went to the wrong path. The message of the exception does not
+  contain the URL.
+* The builder removes whitespace around the server URL, as it does for the API key.
+* `ChallengeStatus` has the new value `cancelled`. privacyIDEA 3.14 and later reports it from `pollTransaction` when
+  the user stopped a push that the user triggered. Before, the client gave `none` for this status. A caller that
+  handles `declined` must also handle `cancelled`.
 * `getTokenInfo` now sends the configured realm. Before, privacyIDEA found the user in its default realm, so the
   token list could belong to a different user with the same login name.
 

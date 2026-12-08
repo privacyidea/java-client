@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import okhttp3.HttpUrl;
 
 import static org.privacyidea.PIConstants.ENDPOINT_AUTH;
 import static org.privacyidea.PIConstants.ENDPOINT_POLLTRANSACTION;
@@ -883,6 +884,7 @@ public class PrivacyIDEA implements Closeable
         private String serviceAccountName = "";
         private String serviceAccountPass = "";
         private String serviceAccountRealm = "";
+        private String apiKey = "";
         private IPILogger logger = null;
         private boolean disableLog = false;
         private IPISimpleLogger simpleLogBridge = null;
@@ -891,13 +893,13 @@ public class PrivacyIDEA implements Closeable
         private int proxyPort = 0;
 
         /**
-         * @param serverURL the server URL is mandatory to communicate with privacyIDEA.
+         * @param serverURL the server URL is mandatory to communicate with privacyIDEA. Surrounding whitespace is removed.
          * @param userAgent the user agent that should be used in the http requests. Should refer to the plugin, something like "privacyIDEA-Keycloak"
          */
         private Builder(String serverURL, String userAgent)
         {
             this.userAgent = userAgent;
-            this.serverURL = serverURL;
+            this.serverURL = serverURL == null ? null : serverURL.trim();
         }
 
         /**
@@ -978,6 +980,20 @@ public class PrivacyIDEA implements Closeable
         }
 
         /**
+         * Set the API key of the API client that was created for this integration in privacyIDEA. The key is sent in the
+         * X-API-Key header with every request, including the service account login. If a single request already has an
+         * X-API-Key header, that header is sent instead. Leading and trailing whitespace is removed.
+         *
+         * @param apiKey API key, for example pi_&lt;key_id&gt;_&lt;secret&gt;. Null or blank sends no key.
+         * @return Builder
+         */
+        public Builder apiKey(String apiKey)
+        {
+            this.apiKey = apiKey == null ? "" : apiKey.trim();
+            return this;
+        }
+
+        /**
          * Disable logging completely regardless of any set loggers.
          *
          * @return Builder
@@ -1024,13 +1040,29 @@ public class PrivacyIDEA implements Closeable
         {
             // Fail fast on a missing server URL rather than letting every later request silently fail when
             // HttpUrl.parse("null/validate/check") returns null.
-            if (serverURL == null || serverURL.trim().isEmpty())
+            if (serverURL == null || serverURL.isEmpty())
             {
                 throw new IllegalArgumentException("serverURL must not be null or empty");
+            }
+            // Every request goes to the server URL followed by an endpoint. If the URL is not an http or https URL, for
+            // example because the scheme is missing, every request fails. After a query or a fragment, the endpoint is
+            // part of that and not of the path, so every request goes to the wrong path. The URL alone is parsed, because
+            // OkHttp reads "https://" + "/validate/check" as the host "validate". The message does not contain the URL,
+            // which can contain a user name and a password.
+            HttpUrl parsedServerURL = HttpUrl.parse(serverURL);
+            if (parsedServerURL == null || parsedServerURL.encodedQuery() != null || parsedServerURL.encodedFragment() != null)
+            {
+                throw new IllegalArgumentException("serverURL must be an http or https URL without a query or a fragment, " +
+                                                   "for example https://privacyidea.example.com");
             }
             if (userAgent == null || userAgent.trim().isEmpty())
             {
                 throw new IllegalArgumentException("userAgent must not be null or empty");
+            }
+            // OkHttp refuses such a header value on every request. The message does not contain the key.
+            if (!apiKey.chars().allMatch(c -> c > 0x20 && c < 0x7f))
+            {
+                throw new IllegalArgumentException("apiKey must contain only visible ASCII characters");
             }
             PIConfig configuration = new PIConfig(serverURL, userAgent);
             configuration.realm = realm;
@@ -1038,6 +1070,7 @@ public class PrivacyIDEA implements Closeable
             configuration.serviceAccountName = serviceAccountName;
             configuration.serviceAccountPass = serviceAccountPass;
             configuration.serviceAccountRealm = serviceAccountRealm;
+            configuration.apiKey = apiKey;
             configuration.disableLog = disableLog;
             configuration.httpTimeoutMs = httpTimeoutMs;
             configuration.setProxy(proxyHost, proxyPort);
