@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import okhttp3.HttpUrl;
 
 import static org.privacyidea.PIConstants.ENDPOINT_AUTH;
 import static org.privacyidea.PIConstants.ENDPOINT_POLLTRANSACTION;
@@ -890,13 +891,13 @@ public class PrivacyIDEA implements Closeable
         private int proxyPort = 0;
 
         /**
-         * @param serverURL the server URL is mandatory to communicate with privacyIDEA.
+         * @param serverURL the server URL is mandatory to communicate with privacyIDEA. Surrounding whitespace is removed.
          * @param userAgent the user agent that should be used in the http requests. Should refer to the plugin, something like "privacyIDEA-Keycloak"
          */
         private Builder(String serverURL, String userAgent)
         {
             this.userAgent = userAgent;
-            this.serverURL = serverURL;
+            this.serverURL = serverURL == null ? null : serverURL.trim();
         }
 
         /**
@@ -1037,9 +1038,20 @@ public class PrivacyIDEA implements Closeable
         {
             // Fail fast on a missing server URL rather than letting every later request silently fail when
             // HttpUrl.parse("null/validate/check") returns null.
-            if (serverURL == null || serverURL.trim().isEmpty())
+            if (serverURL == null || serverURL.isEmpty())
             {
                 throw new IllegalArgumentException("serverURL must not be null or empty");
+            }
+            // Every request goes to the server URL followed by an endpoint. If the URL is not an http or https URL, for
+            // example because the scheme is missing, every request fails. After a query or a fragment, the endpoint is
+            // part of that and not of the path, so every request goes to the wrong path. The URL alone is parsed, because
+            // OkHttp reads "https://" + "/validate/check" as the host "validate". The message does not contain the URL,
+            // which can contain a user name and a password.
+            HttpUrl parsedServerURL = HttpUrl.parse(serverURL);
+            if (parsedServerURL == null || parsedServerURL.encodedQuery() != null || parsedServerURL.encodedFragment() != null)
+            {
+                throw new IllegalArgumentException("serverURL must be an http or https URL without a query or a fragment, " +
+                                                   "for example https://privacyidea.example.com");
             }
             if (userAgent == null || userAgent.trim().isEmpty())
             {
