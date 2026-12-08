@@ -19,7 +19,6 @@ package org.privacyidea;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -127,6 +126,14 @@ public class TestPollTransaction
         setPollTransactionResponse(ChallengeStatus.declined, 1);
         assertEquals(ChallengeStatus.declined, privacyIDEA.pollTransaction(initialResponse.transactionID));
 
+        // privacyIDEA 3.14 and later: the user stopped the push that the user triggered
+        setPollTransactionResponse(ChallengeStatus.cancelled, 1);
+        assertEquals(ChallengeStatus.cancelled, privacyIDEA.pollTransaction(initialResponse.transactionID));
+
+        // A status that this client does not know is none
+        setPollTransactionResponse("expired", 1);
+        assertEquals(ChallengeStatus.none, privacyIDEA.pollTransaction(initialResponse.transactionID));
+
         // Set the server to respond with "accept"
         setPollTransactionResponse(ChallengeStatus.accept, 1);
         assertEquals(ChallengeStatus.accept, privacyIDEA.pollTransaction(initialResponse.transactionID));
@@ -160,7 +167,16 @@ public class TestPollTransaction
 
     private void setPollTransactionResponse(ChallengeStatus challengeStatus, int times)
     {
-        String challengeStatusParameter = getChallengeStatusParameter(challengeStatus);
+        setPollTransactionResponse(challengeStatus == ChallengeStatus.none ? null : challengeStatus.toString(), times);
+    }
+
+    /**
+     * @param challengeStatus the challenge_status of the answer, or null for an answer without one
+     */
+    private void setPollTransactionResponse(String challengeStatus, int times)
+    {
+        String challengeStatusParameter = challengeStatus == null ? ""
+                                          : "\"detail\": {\n\"challenge_status\": \"" + challengeStatus + "\"\n},\n";
         mockServer.when(HttpRequest.request()
                                    .withMethod("GET")
                                    .withPath("/validate/polltransaction")
@@ -172,25 +188,6 @@ public class TestPollTransaction
                                        .withDelay(TimeUnit.MILLISECONDS, 50));
     }
 
-    private static @NotNull String getChallengeStatusParameter(ChallengeStatus challengeStatus)
-    {
-        String challengeStatusParameter = "";
-        if (challengeStatus == ChallengeStatus.accept)
-        {
-            challengeStatusParameter = "\"detail\": {\n\"challenge_status\": \"accept\"\n},\n";
-        }
-        else if (challengeStatus == ChallengeStatus.declined)
-        {
-            challengeStatusParameter = "\"detail\": {\n\"challenge_status\": \"declined\"\n},\n";
-
-        }
-        else if (challengeStatus == ChallengeStatus.pending)
-        {
-            challengeStatusParameter = "\"detail\": {\n\"challenge_status\": \"pending\"\n},\n";
-        }
-        return challengeStatusParameter;
-    }
-    
     @After
     public void tearDown()
     {

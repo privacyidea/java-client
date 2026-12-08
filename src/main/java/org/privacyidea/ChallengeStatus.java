@@ -14,7 +14,12 @@
  */
 package org.privacyidea;
 
+/**
+ * The status of a challenge that /validate/polltransaction reports. declined: the user refused a challenge that the user
+ * did not trigger. cancelled: the user stopped a challenge that the user triggered (privacyIDEA 3.14 and later). none: no
+ * answer, an error, or a status that this client does not know.
+ */
 public enum ChallengeStatus
 {
-    accept, declined, pending, none
+    accept, declined, cancelled, pending, none
 }

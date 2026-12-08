@@ -25,6 +25,8 @@ class PIConfig
     public String serviceAccountName = "";
     public String serviceAccountPass = "";
     public String serviceAccountRealm = "";
+    // Sent in the X-API-Key header with every request, if not empty
+    public String apiKey = "";
     public boolean disableLog = false;
     // Default matches PrivacyIDEA.Builder.httpTimeoutMs so the two do not disagree.
     public int httpTimeoutMs = 10000;
